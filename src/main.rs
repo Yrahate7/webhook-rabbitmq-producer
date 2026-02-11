@@ -7,7 +7,7 @@ use lapin::{
 };
 use mongodb::{
     Client,
-    bson::doc,
+    bson::{DateTime, Document, doc},
     error::{ErrorKind, WriteFailure},
 };
 use sha2::{Digest, Sha256};
@@ -52,12 +52,36 @@ fn payload_hash(payload: &[u8]) -> String {
 // ============================
 //
 
-async fn check_and_insert_hash(mongo: &Client, collection: &str, hash: &str) -> Result<bool> {
+async fn check_and_insert_hash(
+    mongo: &Client,
+    collection: &str,
+    hash: &str,
+    raw_payload: &[u8],
+) -> Result<bool> {
     let coll = mongo
         .database("webhooks")
-        .collection::<mongodb::bson::Document>(collection);
+        .collection::<Document>(collection);
 
-    let res = coll.insert_one(doc! { "payload_hash": hash }, None).await;
+    // Parse JSON safely
+    let payload_json: serde_json::Value = match serde_json::from_slice(raw_payload) {
+        Ok(v) => v,
+        Err(_) => {
+            // If payload is not JSON, store raw as string
+            serde_json::json!({
+                "raw": String::from_utf8_lossy(raw_payload)
+            })
+        }
+    };
+
+    let document = doc! {
+        "payload_hash": hash,
+        "queue": collection,
+        "payload": mongodb::bson::to_bson(&payload_json)?,
+        "created_at": DateTime::now(),
+        "status": "received"
+    };
+
+    let res = coll.insert_one(document, None).await;
 
     match res {
         Ok(_) => Ok(true),
@@ -224,7 +248,7 @@ async fn worker_loop(rx: Arc<Mutex<mpsc::Receiver<QueuedJob>>>, state: AppState)
 
         let hash = payload_hash(&job.raw_payload);
 
-        match check_and_insert_hash(&state.mongo, &job.queue, &hash).await {
+        match check_and_insert_hash(&state.mongo, &job.queue, &hash, &job.raw_payload).await {
             Ok(true) => {
                 let _ = setup_queue_once(&state, &job.queue).await;
 
@@ -327,6 +351,9 @@ async fn main() -> Result<()> {
     for _ in 0..4 {
         tokio::spawn(worker_loop(rx.clone(), state.clone()));
     }
+    let bind_addr = "0.0.0.0:8080";
+
+    println!("🚀 Server starting on http://{bind_addr}");
 
     HttpServer::new(move || {
         App::new()
