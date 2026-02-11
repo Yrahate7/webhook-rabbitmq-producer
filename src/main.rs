@@ -1,29 +1,44 @@
-use actix_web::{HttpResponse, web};
-use lapin::Channel;
-use lapin::{BasicProperties, options::BasicPublishOptions};
-use lapin::{options::*, types::FieldTable};
-use mongodb::Client;
-use mongodb::bson::doc;
-use mongodb::error::{ErrorKind, WriteFailure};
+use actix_web::{App, HttpResponse, HttpServer, web};
+use anyhow::Result;
+use lapin::{
+    BasicProperties, Channel, Connection, ConnectionProperties,
+    options::*,
+    types::{FieldTable, LongString},
+};
+use mongodb::{
+    Client,
+    bson::doc,
+    error::{ErrorKind, WriteFailure},
+};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
-use tokio::sync::{Mutex, mpsc};
+use std::{collections::HashSet, ops::Deref, sync::Arc};
+use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 
-use std::collections::HashSet;
-use tokio::sync::RwLock;
+//
+// ============================
+//  APP STATE
+// ============================
+//
+
 #[derive(Clone)]
-pub struct AppState {
-    pub mongo: Client,
-    pub rabbit: Channel,
-    pub tx: mpsc::Sender<QueuedJob>,
-    pub declared_queues: Arc<RwLock<HashSet<String>>>,
+struct AppState {
+    mongo: Client,
+    rabbit_pool: ChannelPool,
+    tx: mpsc::Sender<QueuedJob>,
+    declared_queues: Arc<RwLock<HashSet<String>>>,
 }
 
 #[derive(Debug)]
-pub struct QueuedJob {
-    pub queue: String,
-    pub raw_payload: Vec<u8>,
+struct QueuedJob {
+    queue: String,
+    raw_payload: Vec<u8>,
 }
+
+//
+// ============================
+//  HASHING
+// ============================
+//
 
 fn payload_hash(payload: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -31,11 +46,13 @@ fn payload_hash(payload: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-async fn check_and_insert_hash(
-    mongo: &Client,
-    collection: &str,
-    hash: &str,
-) -> anyhow::Result<bool> {
+//
+// ============================
+//  MONGODB IDEMPOTENCY
+// ============================
+//
+
+async fn check_and_insert_hash(mongo: &Client, collection: &str, hash: &str) -> Result<bool> {
     let coll = mongo
         .database("webhooks")
         .collection::<mongodb::bson::Document>(collection);
@@ -47,7 +64,7 @@ async fn check_and_insert_hash(
         Err(e) => {
             if let ErrorKind::Write(WriteFailure::WriteError(ref w)) = *e.kind {
                 if w.code == 11000 {
-                    return Ok(false); // duplicate key
+                    return Ok(false);
                 }
             }
             Err(e.into())
@@ -55,12 +72,17 @@ async fn check_and_insert_hash(
     }
 }
 
-async fn setup_queue(channel: &Channel, name: &str) -> anyhow::Result<()> {
+//
+// ============================
+//  RABBITMQ TOPOLOGY
+// ============================
+//
+
+async fn setup_queue(channel: &Channel, name: &str) -> Result<()> {
     let retry_queue = format!("{name}.retry");
     let dlq = format!("{name}.dlq");
 
     // Main queue
-
     channel
         .queue_declare(name, QueueDeclareOptions::default(), {
             let mut args = FieldTable::default();
@@ -76,9 +98,7 @@ async fn setup_queue(channel: &Channel, name: &str) -> anyhow::Result<()> {
         })
         .await?;
 
-    // Retry queue (TTL → back to main)
-    use lapin::types::{FieldTable, LongString};
-
+    // Retry queue
     channel
         .queue_declare(&retry_queue, QueueDeclareOptions::default(), {
             let mut args = FieldTable::default();
@@ -102,25 +122,97 @@ async fn setup_queue(channel: &Channel, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn publish(
-    channel: &Channel,
-    queue: &str,
-    payload: &[u8],
-    retries: u8,
-) -> anyhow::Result<()> {
-    let props = BasicProperties::default().with_headers({
-        let mut h = FieldTable::default();
-        h.insert("x-retries".into(), retries.into());
-        h
-    });
+//
+// ============================
+//  CHANNEL POOL (SEMAPHORE + RAII)
+// ============================
+//
 
-    channel
-        .basic_publish("", queue, BasicPublishOptions::default(), payload, props)
-        .await?
-        .await?;
-
-    Ok(())
+#[derive(Clone)]
+struct ChannelPool {
+    connection: Arc<Connection>,
+    channels: Arc<Mutex<Vec<Channel>>>,
+    semaphore: Arc<Semaphore>,
 }
+
+impl ChannelPool {
+    async fn new(conn: Connection, size: usize) -> Result<Self> {
+        let connection = Arc::new(conn);
+
+        let mut channels = Vec::with_capacity(size);
+        for _ in 0..size {
+            channels.push(connection.create_channel().await?);
+        }
+
+        Ok(Self {
+            connection,
+            channels: Arc::new(Mutex::new(channels)),
+            semaphore: Arc::new(Semaphore::new(size)),
+        })
+    }
+
+    async fn acquire(&self) -> Result<PooledChannel> {
+        let permit = self.semaphore.clone().acquire_owned().await?;
+
+        let mut guard = self.channels.lock().await;
+
+        let channel = guard
+            .pop()
+            .expect("Semaphore and channel vector out of sync");
+
+        Ok(PooledChannel {
+            channel: Some(channel),
+            pool: self.clone(),
+            _permit: permit,
+        })
+    }
+}
+
+struct PooledChannel {
+    channel: Option<Channel>,
+    pool: ChannelPool,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Deref for PooledChannel {
+    type Target = Channel;
+
+    fn deref(&self) -> &Self::Target {
+        self.channel.as_ref().unwrap()
+    }
+}
+
+impl Drop for PooledChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take() {
+            let pool = self.pool.clone();
+
+            tokio::spawn(async move {
+                let healthy_channel = if channel.status().connected() {
+                    channel
+                } else {
+                    match pool.connection.create_channel().await {
+                        Ok(ch) => ch,
+                        Err(e) => {
+                            eprintln!("Failed to recreate channel: {e:?}");
+                            return;
+                        }
+                    }
+                };
+
+                let mut guard = pool.channels.lock().await;
+                guard.push(healthy_channel);
+            });
+        }
+    }
+}
+
+//
+// ============================
+//  WORKER
+// ============================
+//
+
 async fn worker_loop(rx: Arc<Mutex<mpsc::Receiver<QueuedJob>>>, state: AppState) {
     loop {
         let job = {
@@ -135,13 +227,57 @@ async fn worker_loop(rx: Arc<Mutex<mpsc::Receiver<QueuedJob>>>, state: AppState)
         match check_and_insert_hash(&state.mongo, &job.queue, &hash).await {
             Ok(true) => {
                 let _ = setup_queue_once(&state, &job.queue).await;
-                let _ = publish(&state.rabbit, &job.queue, &job.raw_payload, 0).await;
+
+                if let Ok(ch) = state.rabbit_pool.acquire().await {
+                    if let Ok(confirm) = ch
+                        .basic_publish(
+                            "",
+                            &job.queue,
+                            BasicPublishOptions::default(),
+                            &job.raw_payload,
+                            BasicProperties::default(),
+                        )
+                        .await
+                    {
+                        let _ = confirm.await;
+                    }
+                }
             }
             Ok(false) => {}
-            Err(e) => eprintln!("worker error: {e:?}"),
+            Err(e) => eprintln!("Worker error: {e:?}"),
         }
     }
 }
+
+//
+// ============================
+//  QUEUE SETUP CACHE
+// ============================
+//
+
+async fn setup_queue_once(state: &AppState, queue: &str) -> Result<()> {
+    {
+        let read = state.declared_queues.read().await;
+        if read.contains(queue) {
+            return Ok(());
+        }
+    }
+
+    let mut write = state.declared_queues.write().await;
+
+    if write.insert(queue.to_string()) {
+        let ch = state.rabbit_pool.acquire().await?;
+        setup_queue(&ch, queue).await?;
+    }
+
+    Ok(())
+}
+
+//
+// ============================
+//  HTTP HANDLER
+// ============================
+//
 
 async fn webhook(
     path: web::Path<String>,
@@ -153,7 +289,6 @@ async fn webhook(
         raw_payload: body.to_vec(),
     };
 
-    // Backpressure here
     if state.tx.try_send(job).is_err() {
         return HttpResponse::ServiceUnavailable().finish();
     }
@@ -161,53 +296,40 @@ async fn webhook(
     HttpResponse::Ok().finish()
 }
 
-async fn setup_queue_once(state: &AppState, queue: &str) -> anyhow::Result<()> {
-    {
-        // Fast path (read lock)
-        let read = state.declared_queues.read().await;
-        if read.contains(queue) {
-            return Ok(());
-        }
-    }
-
-    // Slow path (write lock)
-    let mut write = state.declared_queues.write().await;
-    if write.insert(queue.to_string()) {
-        setup_queue(&state.rabbit, queue).await?;
-    }
-
-    Ok(())
-}
+//
+// ============================
+//  MAIN
+// ============================
+//
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let mongo = mongodb::Client::with_uri_str("mongodb://localhost:27017").await?;
+async fn main() -> Result<()> {
+    let mongo = Client::with_uri_str("mongodb://localhost:27017").await?;
 
-    let rabbit = lapin::Connection::connect(
+    let conn = Connection::connect(
         "amqp://guest:guest@localhost:5672/%2f",
-        lapin::ConnectionProperties::default(),
+        ConnectionProperties::default(),
     )
-    .await?
-    .create_channel()
     .await?;
+
+    let rabbit_pool = ChannelPool::new(conn, 8).await?;
 
     let (tx, rx) = mpsc::channel::<QueuedJob>(1000);
     let rx = Arc::new(Mutex::new(rx));
 
     let state = AppState {
         mongo,
-        rabbit,
+        rabbit_pool,
         tx,
         declared_queues: Arc::new(RwLock::new(HashSet::new())),
     };
 
-    // Spawn fixed workers
     for _ in 0..4 {
         tokio::spawn(worker_loop(rx.clone(), state.clone()));
     }
 
-    actix_web::HttpServer::new(move || {
-        actix_web::App::new()
+    HttpServer::new(move || {
+        App::new()
             .app_data(web::Data::new(state.clone()))
             .route("/webhook/{queue}", web::post().to(webhook))
     })
