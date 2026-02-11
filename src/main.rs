@@ -1,5 +1,6 @@
 use actix_web::{App, HttpResponse, HttpServer, web};
 use anyhow::Result;
+use dotenvy::dotenv;
 use lapin::{
     BasicProperties, Channel, Connection, ConnectionProperties,
     options::*,
@@ -11,6 +12,7 @@ use mongodb::{
     error::{ErrorKind, WriteFailure},
 };
 use sha2::{Digest, Sha256};
+use std::env;
 use std::{collections::HashSet, ops::Deref, sync::Arc};
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
 
@@ -328,17 +330,26 @@ async fn webhook(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mongo = Client::with_uri_str("mongodb://localhost:27017").await?;
+    dotenv().ok(); // load .env
 
-    let conn = Connection::connect(
-        "amqp://guest:guest@localhost:5672/%2f",
-        ConnectionProperties::default(),
-    )
-    .await?;
+    let mongo_uri = env::var("MONGO_URI").expect("MONGO_URI must be set");
 
-    let rabbit_pool = ChannelPool::new(conn, 8).await?;
+    let mongo = Client::with_uri_str(&mongo_uri).await?;
 
-    let (tx, rx) = mpsc::channel::<QueuedJob>(1000);
+    let rabbit_uri = env::var("RABBITMQ_URI").expect("RABBITMQ_URI must be set");
+    let conn = Connection::connect(&rabbit_uri, ConnectionProperties::default()).await?;
+    let pool_size: usize = env::var("CHANNEL_POOL_SIZE")
+        .unwrap_or_else(|_| "8".to_string())
+        .parse()
+        .expect("CHANNEL_POOL_SIZE must be a number");
+    let rabbit_pool = ChannelPool::new(conn, pool_size).await?;
+
+    let queue_buffer: usize = env::var("QUEUE_BUFFER")
+    .unwrap_or_else(|_| "1000".to_string())
+    .parse()
+    .expect("QUEUE_BUFFER must be a number");
+
+    let (tx, rx) = mpsc::channel::<QueuedJob>(queue_buffer);
     let rx = Arc::new(Mutex::new(rx));
 
     let state = AppState {
@@ -348,19 +359,30 @@ async fn main() -> Result<()> {
         declared_queues: Arc::new(RwLock::new(HashSet::new())),
     };
 
-    for _ in 0..4 {
+    let worker_count: usize = env::var("WORKER_COUNT")
+        .unwrap_or_else(|_| "4".to_string())
+        .parse()
+        .expect("WORKER_COUNT must be a number");
+
+    for _ in 0..worker_count {
         tokio::spawn(worker_loop(rx.clone(), state.clone()));
     }
     let bind_addr = "0.0.0.0:8080";
 
     println!("🚀 Server starting on http://{bind_addr}");
 
+    let host = env::var("SERVER_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let port: u16 = env::var("SERVER_PORT")
+        .unwrap_or_else(|_| "8080".to_string())
+        .parse()
+        .expect("SERVER_PORT must be a number");
+
     HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(state.clone()))
             .route("/webhook/{queue}", web::post().to(webhook))
     })
-    .bind(("0.0.0.0", 8080))?
+    .bind((host, port))?
     .run()
     .await?;
 
